@@ -1,0 +1,3736 @@
+<!-- livebook:{"persist_outputs":true} -->
+
+# Yolov3-tinyu in Axon
+
+```elixir
+Mix.install([
+  :axon,
+  :nx,
+  :exla,
+  :evision,
+  :kino,
+  :bumblebee,
+  {:kino_yolo, github: "poeticoding/kino_yolo"},
+  {:image, "~> 0.59", force: true},
+], [
+  config: [nx: [default_backend: EXLA.Backend]],
+  system_env: %{
+    "ELIXIR_ERL_OPTIONS" => "+sssdio 128",
+    # "TF_CUDA_VERSION" => "12.6",
+    # "EXLA_TARGET" => "cuda",
+    # "XLA_TARGET" => "cuda12",
+    # "XLA_FLAGS" => "--xla_gpu_cuda_data_dir=/usr/local/cuda-12.6"
+  }
+])
+
+# Nx.global_default_backend({EXLA.Backend, client: :cuda})
+# Nx.Defn.default_options(compiler: EXLA, client: :cuda)
+Nx.global_default_backend(EXLA.Backend)
+Nx.Defn.default_options(compiler: EXLA)
+```
+
+## Architecture
+
+```elixir
+put_conv_params = fn params, obj, block_name ->
+  conv_weights = List.first(obj.state["_modules"]["conv"].state["_parameters"]["weight"].args)
+  Map.put(params, "#{block_name}.conv", %{"kernel" => conv_weights})
+end
+
+put_bn_params = fn params, obj, block_name ->
+  %{
+          "_buffers" => %{
+            "running_mean" => bn_running_mean,
+            "running_var" => bn_running_var,
+          },
+          "_parameters" => %{
+            "bias" => bn_bias,
+            "weight" => bn_weight,
+          },
+  } = obj.state["_modules"]["bn"].state
+
+  [%{shape: {shape}} | _] = bn_bias.args
+  bn_weights = %{
+      "mean" => Nx.reshape(bn_running_mean, {shape, 1, 1}),
+      "var" => Nx.reshape(bn_running_var, {shape, 1, 1}),
+      "beta" => Nx.reshape(List.first(bn_bias.args), {shape, 1, 1}),
+      "gamma" => Nx.reshape(List.first(bn_weight.args), {shape, 1, 1})
+  }
+
+  Map.put(params, "#{block_name}.bn", bn_weights)
+end
+
+put_block_params = fn params, obj, block_name ->
+  params
+  |> put_conv_params.(obj, block_name)
+  |> put_bn_params.(obj, block_name)
+end
+
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+#Function<40.81571850/3 in :erl_eval.expr/6>
+```
+
+```elixir
+conv_block = fn model, conv_units, kernel_size, strides, padding, idx ->
+  padding_spec = [
+    {padding, padding},
+    {padding, padding}
+  ]
+
+  model
+  |> Axon.conv(conv_units, kernel_size: {kernel_size, kernel_size}, strides: strides, padding: padding_spec, use_bias: false, channels: :first, name: "#{idx}.conv")
+  |> Axon.batch_norm(channel_index: 1, epsilon: 0.001, momentum: 0.03, name: "#{idx}.bn")
+  |> Axon.silu(name: "#{idx}.act")
+end
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+#Function<37.81571850/6 in :erl_eval.expr/6>
+```
+
+```elixir
+backbone1 =
+  Axon.input("input", shape: {nil, 3, 416, 416})
+  |> conv_block.(16, 3, 1, 1, "0")  
+  |> Axon.max_pool(name: "1.pool", kernel_size: 2, strides: 2, channels: :first)
+  |> conv_block.(32, 3, 1, 1, "2")  
+  |> Axon.max_pool(name: "3.pool", kernel_size: 2, strides: 2, channels: :first)
+  |> conv_block.(64, 3, 1, 1, "4")  
+  |> Axon.max_pool(name: "5.pool", kernel_size: 2, strides: 2, channels: :first)
+  |> conv_block.(128, 3, 1, 1, "6")  
+  |> Axon.max_pool(name: "7.pool", kernel_size: 2, strides: 2, channels: :first)
+  |> conv_block.(256, 3, 1, 1, "8")
+  # outputs {1, 256, 26, 26}
+
+#p4 is 26x26 grid 2^4 = 16 and 26 = 416/16
+#p5 is 13x13 grid 2^5 = 32 and 13 = 416/32
+backbone2 =
+  backbone1
+  |> Axon.max_pool(name: "9.pool", kernel_size: 2, strides: 2, channels: :first)
+  # outputs {1, 256, 13, 13} 
+  |> conv_block.(512, 3, 1, 1, "10")  
+  |> Axon.pad([{0, 1}, {0, 1}], 0, channels: :first, name: "11.zeropad")
+  |> Axon.max_pool(name: "12.pool", kernel_size: 2, strides: 1, channels: :first)
+  |> conv_block.(1024, 3, 1, 1, "13")
+  |> conv_block.(256, 1, 1, 0, "14")
+  # -> {1, 256, 13, 13}
+
+
+backbone_p5_13x13 = out_15 =
+  backbone2
+  |> conv_block.(512, 3, 1, 1, "15")
+# -> {1, 512, 13, 13}
+
+# 80 = number of COCO classes
+classes_detector_p5_13x13 = 
+  backbone_p5_13x13
+  |> conv_block.(256, 3, 1, 1, "cv3.1.0")
+  |> conv_block.(256, 3, 1, 1, "cv3.1.1")
+  |> Axon.conv(80, kernel_size: 1, strides: 1, use_bias: true, channels: :first, 
+    name: "cv3.1.2.conv")
+  # -> {1, 80, 13, 13}
+
+boxes_detector_p5_13x13 = 
+  backbone_p5_13x13
+  |> conv_block.(64, 3, 1, 1, "cv2.1.0")
+  |> conv_block.(64, 3, 1, 1, "cv2.1.1")
+  # |> Axon.freeze()
+  |> Axon.conv(64, kernel_size: 1, strides: 1, use_bias: true, channels: :first, 
+    name: "cv2.1.2.conv")
+  # -> {1, 64, 13, 13}
+
+# 64 for boxes
+# 80 for classes
+detector_head_p5_13x13 = 
+  Axon.concatenate([boxes_detector_p5_13x13, classes_detector_p5_13x13], axis: 1)
+  |> Axon.reshape({1, 64 + 80, 13*13}, name: "20.p5_reshape")
+
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+#Axon<
+  inputs: %{"input" => {nil, 3, 416, 416}}
+  outputs: "20.p5_reshape"
+  nodes: 52
+>
+```
+
+```elixir
+backbone_p4_26x26 = 
+  backbone2
+  |> conv_block.(128, 1, 1, 0, "16")
+  |> Axon.resize({26, 26}, channels: :first, name: "17.resize")
+  # -> {1, 128, 26, 26}
+
+backbone_p4_26x26 = out_19 =
+  # [{1, 128, 26, 26}, {1, 256, 26, 26}]
+  Axon.concatenate([backbone_p4_26x26, backbone1], axis: 1, name: "18.concat")
+  # -> {1, 384, 26, 26}
+  |> conv_block.(256, 3, 1, 1, "19")
+
+boxes_detector_p4_26x26 =
+  backbone_p4_26x26
+  |> conv_block.(64, 3, 1, 1, "cv2.0.0")
+  |> conv_block.(64, 3, 1, 1, "cv2.0.1")
+  |> Axon.conv(64, kernel_size: 1, strides: 1, use_bias: true, channels: :first, 
+    name: "cv2.0.2.conv")
+  # -> {1, 64, 26, 26}
+
+# 80 = number of COCO classes
+classes_detector_p4_26x26 = 
+  backbone_p4_26x26
+  |> conv_block.(256, 3, 1, 1, "cv3.0.0")
+  |> conv_block.(256, 3, 1, 1, "cv3.0.1")
+  |> Axon.conv(80, kernel_size: 1, strides: 1, use_bias: true, channels: :first, 
+    name: "cv3.0.2.conv")
+  # -> {1, 80, 26, 26}
+
+detector_head_p4_26x26 = 
+  Axon.concatenate([boxes_detector_p4_26x26, classes_detector_p4_26x26], axis: 1)
+# -> {1, 144, 26, 26}
+  #144 = 64 + 80 (classes)
+  |> Axon.reshape({1, 64 + 80, 26*26}, name: "20.p4_reshape")
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+#Axon<
+  inputs: %{"input" => {nil, 3, 416, 416}}
+  outputs: "20.p4_reshape"
+  nodes: 58
+>
+```
+
+```elixir
+# {1, 144, 26, 26} - detector_head_p4_26x26
+# {1, 144, 13, 13} - detector_head_p5_13x13
+
+{boxes_head, classes_head} = 
+  Axon.concatenate([detector_head_p4_26x26, detector_head_p5_13x13], axis: -1)
+  |> Axon.split([64, 80], axis: 1, name: "20.box_class_split")
+
+
+classes_head = Axon.sigmoid(classes_head)
+
+boxes_head = 
+  boxes_head
+  |> Axon.reshape({1, 4, 16, 845}, name: "dfl.in.reshape")
+  |> Axon.transpose([0, 2, 1, 3], name: "dfl.transpose")
+  |> Axon.softmax(axis: 1, name: "dfl.softmax")
+  |> Axon.conv(1, kernel_size: 1, strides: 1, channels: :first, name: "dfl.conv")
+  |> Axon.reshape({1, 4, 845}, name: "dfl.out.reshape")
+
+
+# left top, right bottom coordinates
+{boxes_lt, boxes_rb} =
+  boxes_head
+  |> Axon.split(2, axis: 1, name: "split_lt_rb")
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+{#Axon<
+   inputs: %{"input" => {nil, 3, 416, 416}}
+   outputs: "split_lt_rb"
+   nodes: 87
+ >,
+ #Axon<
+   inputs: %{"input" => {nil, 3, 416, 416}}
+   outputs: "split_lt_rb"
+   nodes: 87
+ >}
+```
+
+```elixir
+# anchors unsqueezed
+# [0][0:676] first 26x26 = 676 from 0.5 to 25.5
+# [0][676:845] next 13x13 = 169 from 0.5 to 12.5
+
+# [1][0:26] = 0.5
+# [1][26:2*26] = 1.5
+# ....
+# [1][26*25:26*26] = 25.5
+# then the same thing with 13x13
+
+
+anchors_x = Nx.concatenate([
+  Nx.linspace(0.5, 25.5, n: 26)
+  |> Nx.broadcast({26, 26})
+  |> Nx.flatten(),
+
+  Nx.linspace(0.5, 12.5, n: 13)
+  |> Nx.broadcast({13, 13})
+  |> Nx.flatten()
+])
+|> Nx.reshape({1, 845})
+
+
+
+anchors_y = 
+  1..26
+  |> Enum.map(&List.duplicate(&1, 26))
+  |> List.flatten()
+  |> Enum.map(& &1 - 0.5)
+  |> Kernel.++(
+    1..13
+    |> Enum.map(&List.duplicate(&1, 13))
+    |> List.flatten()
+    |> Enum.map(& &1 - 0.5)  
+  )
+  |> Nx.tensor()
+  |> Nx.reshape({1, 845})
+
+
+anchors = 
+  [anchors_x, anchors_y] 
+  |> Nx.concatenate(axis: 0)
+  |> Nx.new_axis(0)
+
+
+strides = 
+  Nx.concatenate([Nx.broadcast(16, {26*26}), Nx.broadcast(32, {13*13})])
+  |> Nx.reshape({1, 26*26 + 13*13})
+
+anchors_layer = Axon.constant(anchors, name: "anchors")
+
+x1y1 = Axon.subtract(anchors_layer, boxes_lt)
+x2y2 = Axon.add(anchors_layer, boxes_rb)
+wh = Axon.subtract(x2y2, x1y1)
+c_xy = 
+  Axon.add(x1y1, x2y2)
+  |> Axon.multiply(Axon.constant(Nx.tensor(0.5), name: "0.5"))
+  
+
+final_bboxes = 
+  Axon.concatenate([c_xy, wh], axis: 1)
+  |> Axon.multiply(Axon.constant(strides, name: "strides"))
+
+
+head = 
+  Axon.concatenate([final_bboxes, classes_head], axis: 1)
+  |> Axon.transpose([0, 2, 1])
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+#Axon<
+  inputs: %{"input" => {nil, 3, 416, 416}}
+  outputs: "transpose_1"
+  nodes: 110
+>
+```
+
+```elixir
+Axon.Display.as_graph(head, Nx.template({1, 3, 416, 416}, :f32))
+```
+
+<!-- livebook:{"output":true} -->
+
+```mermaid
+graph TD;
+267["cv3.1.1.bn (:batch_norm) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+310["sigmoid_0 (:sigmoid) #Nx.Tensor<
+  f32[1][80][845]
+  Nx.TemplateBackend
+>"];
+271["cv2.1.0.bn (:batch_norm) #Nx.Tensor<
+  f32[1][64][13][13]
+  Nx.TemplateBackend
+>"];
+253["12.pool (:max_pool) #Nx.Tensor<
+  f32[1][512][13][13]
+  Nx.TemplateBackend
+>"];
+336["concatenate_5 (:concatenate) #Nx.Tensor<
+  f32[1][84][845]
+  Nx.TemplateBackend
+>"];
+232["1.pool (:max_pool) #Nx.Tensor<
+  f32[1][16][208][208]
+  Nx.TemplateBackend
+>"];
+279["20.p5_reshape (:reshape) #Nx.Tensor<
+  f32[1][144][169]
+  Nx.TemplateBackend
+>"];
+318["anchors (:constant) #Nx.Tensor<
+  f32[1][2][845]
+  Nx.TemplateBackend
+>"];
+334["multiply_1 (:multiply) #Nx.Tensor<
+  f32[1][4][845]
+  Nx.TemplateBackend
+>"];
+321["container_5 (:container) {#Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >}"];
+293["cv2.0.1.bn (:batch_norm) #Nx.Tensor<
+  f32[1][64][26][26]
+  Nx.TemplateBackend
+>"];
+335["container_11 (:container) {#Nx.Tensor<
+   f32[1][4][845]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][80][845]
+   Nx.TemplateBackend
+ >}"];
+273["cv2.1.1.conv (:conv) #Nx.Tensor<
+  f32[1][64][13][13]
+  Nx.TemplateBackend
+>"];
+256["13.act (:silu) #Nx.Tensor<
+  f32[1][1024][13][13]
+  Nx.TemplateBackend
+>"];
+307["concatenate_3 (:concatenate) #Nx.Tensor<
+  f32[1][144][845]
+  Nx.TemplateBackend
+>"];
+323["container_8 (:container) {#Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >}"];
+251["10.act (:silu) #Nx.Tensor<
+  f32[1][512][13][13]
+  Nx.TemplateBackend
+>"];
+292["cv2.0.1.conv (:conv) #Nx.Tensor<
+  f32[1][64][26][26]
+  Nx.TemplateBackend
+>"];
+252["11.zeropad (:pad) #Nx.Tensor<
+  f32[1][512][14][14]
+  Nx.TemplateBackend
+>"];
+305["20.p4_reshape (:reshape) #Nx.Tensor<
+  f32[1][144][676]
+  Nx.TemplateBackend
+>"];
+309["20.box_class_split (:split) #Nx.Tensor<
+  f32[1][80][845]
+  Nx.TemplateBackend
+>"];
+248["9.pool (:max_pool) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+245["8.conv (:conv) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+257["14.conv (:conv) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+243["6.act (:silu) #Nx.Tensor<
+  f32[1][128][52][52]
+  Nx.TemplateBackend
+>"];
+276["cv2.1.2.conv (:conv) #Nx.Tensor<
+  f32[1][64][13][13]
+  Nx.TemplateBackend
+>"];
+244["7.pool (:max_pool) #Nx.Tensor<
+  f32[1][128][26][26]
+  Nx.TemplateBackend
+>"];
+277["container_2 (:container) {#Nx.Tensor<
+   f32[1][64][13][13]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][80][13][13]
+   Nx.TemplateBackend
+ >}"];
+282["16.act (:silu) #Nx.Tensor<
+  f32[1][128][13][13]
+  Nx.TemplateBackend
+>"];
+249["10.conv (:conv) #Nx.Tensor<
+  f32[1][512][13][13]
+  Nx.TemplateBackend
+>"];
+258["14.bn (:batch_norm) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+280["16.conv (:conv) #Nx.Tensor<
+  f32[1][128][13][13]
+  Nx.TemplateBackend
+>"];
+291["cv2.0.0.act (:silu) #Nx.Tensor<
+  f32[1][64][26][26]
+  Nx.TemplateBackend
+>"];
+337["transpose_1 (:transpose) #Nx.Tensor<
+  f32[1][845][84]
+  Nx.TemplateBackend
+>"];
+328["container_7 (:container) {#Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32
+   Nx.TemplateBackend
+ >}"];
+231["0.act (:silu) #Nx.Tensor<
+  f32[1][16][416][416]
+  Nx.TemplateBackend
+>"];
+272["cv2.1.0.act (:silu) #Nx.Tensor<
+  f32[1][64][13][13]
+  Nx.TemplateBackend
+>"];
+255["13.bn (:batch_norm) #Nx.Tensor<
+  f32[1][1024][13][13]
+  Nx.TemplateBackend
+>"];
+275["cv2.1.1.act (:silu) #Nx.Tensor<
+  f32[1][64][13][13]
+  Nx.TemplateBackend
+>"];
+332["strides (:constant) #Nx.Tensor<
+  s32[1][845]
+  Nx.TemplateBackend
+>"];
+301["cv3.0.1.act (:silu) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+242["6.bn (:batch_norm) #Nx.Tensor<
+  f32[1][128][52][52]
+  Nx.TemplateBackend
+>"];
+228[/"input (:input) #Nx.Tensor<
+  f32[1][3][416][416]
+  Nx.TemplateBackend
+>"/];
+260["15.conv (:conv) #Nx.Tensor<
+  f32[1][512][13][13]
+  Nx.TemplateBackend
+>"];
+294["cv2.0.1.act (:silu) #Nx.Tensor<
+  f32[1][64][26][26]
+  Nx.TemplateBackend
+>"];
+264["cv3.1.0.bn (:batch_norm) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+254["13.conv (:conv) #Nx.Tensor<
+  f32[1][1024][13][13]
+  Nx.TemplateBackend
+>"];
+278["concatenate_2 (:concatenate) #Nx.Tensor<
+  f32[1][144][13][13]
+  Nx.TemplateBackend
+>"];
+329["multiply_0 (:multiply) #Nx.Tensor<
+  f32[1][2][845]
+  Nx.TemplateBackend
+>"];
+320["subtract_0 (:subtract) #Nx.Tensor<
+  f32[1][2][845]
+  Nx.TemplateBackend
+>"];
+330["container_9 (:container) {#Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >}"];
+268["cv3.1.1.act (:silu) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+262["15.act (:silu) #Nx.Tensor<
+  f32[1][512][13][13]
+  Nx.TemplateBackend
+>"];
+286["19.conv (:conv) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+303["container_1 (:container) {#Nx.Tensor<
+   f32[1][64][26][26]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][80][26][26]
+   Nx.TemplateBackend
+ >}"];
+266["cv3.1.1.conv (:conv) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+299["cv3.0.1.conv (:conv) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+304["concatenate_1 (:concatenate) #Nx.Tensor<
+  f32[1][144][26][26]
+  Nx.TemplateBackend
+>"];
+298["cv3.0.0.act (:silu) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+311["dfl.in.reshape (:reshape) #Nx.Tensor<
+  f32[1][4][16][845]
+  Nx.TemplateBackend
+>"];
+274["cv2.1.1.bn (:batch_norm) #Nx.Tensor<
+  f32[1][64][13][13]
+  Nx.TemplateBackend
+>"];
+331["concatenate_4 (:concatenate) #Nx.Tensor<
+  f32[1][4][845]
+  Nx.TemplateBackend
+>"];
+295["cv2.0.2.conv (:conv) #Nx.Tensor<
+  f32[1][64][26][26]
+  Nx.TemplateBackend
+>"];
+302["cv3.0.2.conv (:conv) #Nx.Tensor<
+  f32[1][80][26][26]
+  Nx.TemplateBackend
+>"];
+290["cv2.0.0.bn (:batch_norm) #Nx.Tensor<
+  f32[1][64][26][26]
+  Nx.TemplateBackend
+>"];
+283["17.resize (:resize) #Nx.Tensor<
+  f32[1][128][26][26]
+  Nx.TemplateBackend
+>"];
+246["8.bn (:batch_norm) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+236["3.pool (:max_pool) #Nx.Tensor<
+  f32[1][32][104][104]
+  Nx.TemplateBackend
+>"];
+250["10.bn (:batch_norm) #Nx.Tensor<
+  f32[1][512][13][13]
+  Nx.TemplateBackend
+>"];
+270["cv2.1.0.conv (:conv) #Nx.Tensor<
+  f32[1][64][13][13]
+  Nx.TemplateBackend
+>"];
+229["0.conv (:conv) #Nx.Tensor<
+  f32[1][16][416][416]
+  Nx.TemplateBackend
+>"];
+288["19.act (:silu) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+238["4.bn (:batch_norm) #Nx.Tensor<
+  f32[1][64][104][104]
+  Nx.TemplateBackend
+>"];
+327["0.5 (:constant) #Nx.Tensor<
+  f32
+  Nx.TemplateBackend
+>"];
+259["14.act (:silu) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+241["6.conv (:conv) #Nx.Tensor<
+  f32[1][128][52][52]
+  Nx.TemplateBackend
+>"];
+297["cv3.0.0.bn (:batch_norm) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+230["0.bn (:batch_norm) #Nx.Tensor<
+  f32[1][16][416][416]
+  Nx.TemplateBackend
+>"];
+315["dfl.out.reshape (:reshape) #Nx.Tensor<
+  f32[1][4][845]
+  Nx.TemplateBackend
+>"];
+308["20.box_class_split (:split) #Nx.Tensor<
+  f32[1][64][845]
+  Nx.TemplateBackend
+>"];
+322["add_0 (:add) #Nx.Tensor<
+  f32[1][2][845]
+  Nx.TemplateBackend
+>"];
+314["dfl.conv (:conv) #Nx.Tensor<
+  f32[1][1][4][845]
+  Nx.TemplateBackend
+>"];
+237["4.conv (:conv) #Nx.Tensor<
+  f32[1][64][104][104]
+  Nx.TemplateBackend
+>"];
+281["16.bn (:batch_norm) #Nx.Tensor<
+  f32[1][128][13][13]
+  Nx.TemplateBackend
+>"];
+284["container_0 (:container) {#Nx.Tensor<
+   f32[1][128][26][26]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][256][26][26]
+   Nx.TemplateBackend
+ >}"];
+326["add_1 (:add) #Nx.Tensor<
+  f32[1][2][845]
+  Nx.TemplateBackend
+>"];
+325["container_6 (:container) {#Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >}"];
+285["18.concat (:concatenate) #Nx.Tensor<
+  f32[1][384][26][26]
+  Nx.TemplateBackend
+>"];
+333["container_10 (:container) {#Nx.Tensor<
+   f32[1][4][845]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   s32[1][845]
+   Nx.TemplateBackend
+ >}"];
+312["dfl.transpose (:transpose) #Nx.Tensor<
+  f32[1][16][4][845]
+  Nx.TemplateBackend
+>"];
+233["2.conv (:conv) #Nx.Tensor<
+  f32[1][32][208][208]
+  Nx.TemplateBackend
+>"];
+316["split_lt_rb (:split) #Nx.Tensor<
+  f32[1][2][845]
+  Nx.TemplateBackend
+>"];
+317["split_lt_rb (:split) #Nx.Tensor<
+  f32[1][2][845]
+  Nx.TemplateBackend
+>"];
+261["15.bn (:batch_norm) #Nx.Tensor<
+  f32[1][512][13][13]
+  Nx.TemplateBackend
+>"];
+234["2.bn (:batch_norm) #Nx.Tensor<
+  f32[1][32][208][208]
+  Nx.TemplateBackend
+>"];
+306["container_3 (:container) {#Nx.Tensor<
+   f32[1][144][676]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][144][169]
+   Nx.TemplateBackend
+ >}"];
+300["cv3.0.1.bn (:batch_norm) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+265["cv3.1.0.act (:silu) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+269["cv3.1.2.conv (:conv) #Nx.Tensor<
+  f32[1][80][13][13]
+  Nx.TemplateBackend
+>"];
+247["8.act (:silu) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+240["5.pool (:max_pool) #Nx.Tensor<
+  f32[1][64][52][52]
+  Nx.TemplateBackend
+>"];
+235["2.act (:silu) #Nx.Tensor<
+  f32[1][32][208][208]
+  Nx.TemplateBackend
+>"];
+313["dfl.softmax (:softmax) #Nx.Tensor<
+  f32[1][16][4][845]
+  Nx.TemplateBackend
+>"];
+263["cv3.1.0.conv (:conv) #Nx.Tensor<
+  f32[1][256][13][13]
+  Nx.TemplateBackend
+>"];
+289["cv2.0.0.conv (:conv) #Nx.Tensor<
+  f32[1][64][26][26]
+  Nx.TemplateBackend
+>"];
+239["4.act (:silu) #Nx.Tensor<
+  f32[1][64][104][104]
+  Nx.TemplateBackend
+>"];
+296["cv3.0.0.conv (:conv) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+287["19.bn (:batch_norm) #Nx.Tensor<
+  f32[1][256][26][26]
+  Nx.TemplateBackend
+>"];
+324["subtract_1 (:subtract) #Nx.Tensor<
+  f32[1][2][845]
+  Nx.TemplateBackend
+>"];
+319["container_4 (:container) {#Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >, #Nx.Tensor<
+   f32[1][2][845]
+   Nx.TemplateBackend
+ >}"];
+336 --> 337;
+335 --> 336;
+310 --> 335;
+334 --> 335;
+309 --> 310;
+307 --> 309;
+333 --> 334;
+332 --> 333;
+331 --> 333;
+330 --> 331;
+324 --> 330;
+329 --> 330;
+323 --> 324;
+320 --> 323;
+322 --> 323;
+328 --> 329;
+327 --> 328;
+326 --> 328;
+325 --> 326;
+322 --> 325;
+320 --> 325;
+321 --> 322;
+317 --> 321;
+318 --> 321;
+315 --> 317;
+319 --> 320;
+316 --> 319;
+318 --> 319;
+315 --> 316;
+314 --> 315;
+313 --> 314;
+312 --> 313;
+311 --> 312;
+308 --> 311;
+307 --> 308;
+306 --> 307;
+279 --> 306;
+305 --> 306;
+278 --> 279;
+277 --> 278;
+269 --> 277;
+276 --> 277;
+268 --> 269;
+267 --> 268;
+266 --> 267;
+265 --> 266;
+264 --> 265;
+263 --> 264;
+262 --> 263;
+275 --> 276;
+274 --> 275;
+273 --> 274;
+272 --> 273;
+271 --> 272;
+270 --> 271;
+262 --> 270;
+261 --> 262;
+260 --> 261;
+259 --> 260;
+304 --> 305;
+303 --> 304;
+302 --> 303;
+295 --> 303;
+301 --> 302;
+300 --> 301;
+299 --> 300;
+298 --> 299;
+297 --> 298;
+296 --> 297;
+288 --> 296;
+294 --> 295;
+293 --> 294;
+292 --> 293;
+291 --> 292;
+290 --> 291;
+289 --> 290;
+288 --> 289;
+287 --> 288;
+286 --> 287;
+285 --> 286;
+284 --> 285;
+247 --> 284;
+283 --> 284;
+282 --> 283;
+281 --> 282;
+280 --> 281;
+259 --> 280;
+258 --> 259;
+257 --> 258;
+256 --> 257;
+255 --> 256;
+254 --> 255;
+253 --> 254;
+252 --> 253;
+251 --> 252;
+250 --> 251;
+249 --> 250;
+248 --> 249;
+247 --> 248;
+246 --> 247;
+245 --> 246;
+244 --> 245;
+243 --> 244;
+242 --> 243;
+241 --> 242;
+240 --> 241;
+239 --> 240;
+238 --> 239;
+237 --> 238;
+236 --> 237;
+235 --> 236;
+234 --> 235;
+233 --> 234;
+232 --> 233;
+231 --> 232;
+230 --> 231;
+229 --> 230;
+228 --> 229;
+```
+
+## Load Pre-trained Weights
+
+```elixir
+# loading weights
+model_dict = Bumblebee.Conversion.PyTorchLoader.load!("models/yolov3-tinyu.pt")
+pt_model = model_dict["model"].state["_modules"]["model"].state["_modules"]
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+...
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "d" => 1,
+      "f" => [-1, 8],
+      "i" => 18,
+      "training" => false,
+      "type" => "ultralytics.nn.modules.Concat"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "19" => %Unpickler.Object{
+    constructor: "ultralytics.nn.modules.conv.Conv.__new__",
+    args: [%Unpickler.Global{scope: "ultralytics.nn.modules.conv", name: "Conv"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{
+        "act" => %Unpickler.Object{
+          constructor: "torch.nn.modules.activation.SiLU.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.activation", name: "SiLU"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{},
+            "_non_persistent_buffers_set" => %Unpickler.Object{
+              constructor: "__builtin__.set",
+              args: [[]],
+              kwargs: %{},
+              state: nil,
+              ...
+            },
+            "_parameters" => %{},
+            "_state_dict_hooks" => %{},
+            "_state_dict_pre_hooks" => %{},
+            "inplace" => true,
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "bn" => %Unpickler.Object{
+          constructor: "torch.nn.modules.batchnorm.BatchNorm2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.batchnorm", name: "BatchNorm2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{
+              "num_batches_tracked" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {},
+                type: {:s, 64},
+                offset: 0,
+                strides: {},
+                storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/65"}
+              },
+              "running_mean" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {256},
+                type: {:f, 16},
+                offset: 0,
+                strides: {1},
+                storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/63"}
+              },
+              "running_var" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {256},
+                type: {:f, 16},
+                offset: 0,
+                strides: {1},
+                storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/64"}
+              }
+            },
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{},
+            "_non_persistent_buffers_set" => %Unpickler.Object{
+              constructor: "__builtin__.set",
+              args: [[]],
+              kwargs: %{},
+              ...
+            },
+            "_parameters" => %{
+              "bias" => %Unpickler.Object{constructor: "torch._utils._rebuild_parameter", ...},
+              "weight" => %Unpickler.Object{...}
+            },
+            "_state_dict_hooks" => %{},
+            "_state_dict_pre_hooks" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "conv" => %Unpickler.Object{
+          constructor: "torch.nn.modules.conv.Conv2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.conv", name: "Conv2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{},
+            "_non_persistent_buffers_set" => %Unpickler.Object{
+              constructor: "__builtin__.set",
+              args: [...],
+              ...
+            },
+            "_parameters" => %{"bias" => nil, ...},
+            "_reversed_padding_repeated_twice" => {...},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        }
+      },
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "f" => -1,
+      "i" => 19,
+      "training" => false,
+      "type" => "ultralytics.nn.modules.Conv"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "2" => %Unpickler.Object{
+    constructor: "ultralytics.nn.modules.conv.Conv.__new__",
+    args: [%Unpickler.Global{scope: "ultralytics.nn.modules.conv", name: "Conv"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{
+        "act" => %Unpickler.Object{
+          constructor: "torch.nn.modules.activation.SiLU.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.activation", name: "SiLU"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{},
+            "_non_persistent_buffers_set" => %Unpickler.Object{
+              constructor: "__builtin__.set",
+              args: [[]],
+              kwargs: %{},
+              ...
+            },
+            "_parameters" => %{},
+            "_state_dict_hooks" => %{},
+            "_state_dict_pre_hooks" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "bn" => %Unpickler.Object{
+          constructor: "torch.nn.modules.batchnorm.BatchNorm2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.batchnorm", name: "BatchNorm2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{
+              "num_batches_tracked" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {},
+                type: {:s, 64},
+                offset: 0,
+                strides: {},
+                storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/11"}
+              },
+              "running_mean" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {32},
+                type: {:f, 16},
+                offset: 0,
+                strides: {1},
+                storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/9"}
+              },
+              "running_var" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {32},
+                type: {:f, 16},
+                offset: 0,
+                strides: {1},
+                storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/10"}
+              }
+            },
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{},
+            "_non_persistent_buffers_set" => %Unpickler.Object{
+              constructor: "__builtin__.set",
+              args: [...],
+              ...
+            },
+            "_parameters" => %{"bias" => %Unpickler.Object{...}, ...},
+            "_state_dict_hooks" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "conv" => %Unpickler.Object{
+          constructor: "torch.nn.modules.conv.Conv2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.conv", name: "Conv2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{},
+            "_non_persistent_buffers_set" => %Unpickler.Object{constructor: "__builtin__.set", ...},
+            "_parameters" => %{...},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        }
+      },
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "f" => -1,
+      "i" => 2,
+      "training" => false,
+      "type" => "ultralytics.nn.modules.Conv"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "20" => %Unpickler.Object{
+    constructor: "ultralytics.nn.modules.head.Detect.__new__",
+    args: [%Unpickler.Global{scope: "ultralytics.nn.modules.head", name: "Detect"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{
+        "cv2" => %Unpickler.Object{
+          constructor: "torch.nn.modules.container.ModuleList.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.container", name: "ModuleList"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{
+              "0" => %Unpickler.Object{
+                constructor: "torch.nn.modules.container.Sequential.__new__",
+                args: [...],
+                ...
+              },
+              "1" => %Unpickler.Object{
+                constructor: "torch.nn.modules.container.Sequential.__new__",
+                ...
+              }
+            },
+            "_non_persistent_buffers_set" => %Unpickler.Object{
+              constructor: "__builtin__.set",
+              args: [...],
+              ...
+            },
+            "_parameters" => %{},
+            "_state_dict_hooks" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "cv3" => %Unpickler.Object{
+          constructor: "torch.nn.modules.container.ModuleList.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.container", name: "ModuleList"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{
+              "0" => %Unpickler.Object{
+                constructor: "torch.nn.modules.container.Sequential.__new__",
+                ...
+              },
+              "1" => %Unpickler.Object{...}
+            },
+            "_non_persistent_buffers_set" => %Unpickler.Object{constructor: "__builtin__.set", ...},
+            "_parameters" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "dfl" => %Unpickler.Object{
+          constructor: "ultralytics.nn.modules.block.DFL.__new__",
+          args: [%Unpickler.Global{scope: "ultralytics.nn.modules.block", name: "DFL"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{"conv" => %Unpickler.Object{...}},
+            "_non_persistent_buffers_set" => %Unpickler.Object{...},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        }
+      },
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "anchors" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+        shape: {2, 1470},
+        type: {:f, 16},
+        offset: 0,
+        strides: {1, 2},
+        storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/124"}
+      },
+      "f" => [19, 15],
+      "i" => 20,
+      "inplace" => true,
+      "nc" => 80,
+      "nl" => 2,
+      "no" => 144,
+      "reg_max" => 16,
+      "shape" => %Unpickler.Object{
+        constructor: "torch.Size",
+        args: [{136, 256, 42, 28}],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "stride" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+        shape: {2},
+        type: {:f, 16},
+        offset: 0,
+        strides: {1},
+        storage: {:zip, ...}
+      },
+      "strides" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+        shape: {1, 1470},
+        type: {:f, 16},
+        offset: 0,
+        strides: {1, ...},
+        storage: {...}
+      },
+      "training" => false,
+      "type" => "ultralytics.nn.modules.Detect"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "3" => %Unpickler.Object{
+    constructor: "torch.nn.modules.pooling.MaxPool2d.__new__",
+    args: [%Unpickler.Global{scope: "torch.nn.modules.pooling", name: "MaxPool2d"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{},
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "ceil_mode" => false,
+      "dilation" => 1,
+      "f" => -1,
+      "i" => 3,
+      "kernel_size" => 2,
+      "padding" => 0,
+      "return_indices" => false,
+      "stride" => 2,
+      "training" => false,
+      "type" => "torch.nn.modules.pooling.MaxPool2d"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "4" => %Unpickler.Object{
+    constructor: "ultralytics.nn.modules.conv.Conv.__new__",
+    args: [%Unpickler.Global{scope: "ultralytics.nn.modules.conv", name: "Conv"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{
+        "act" => %Unpickler.Object{
+          constructor: "torch.nn.modules.activation.SiLU.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.activation", name: "SiLU"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{},
+            "_non_persistent_buffers_set" => %Unpickler.Object{...},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "bn" => %Unpickler.Object{
+          constructor: "torch.nn.modules.batchnorm.BatchNorm2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.batchnorm", name: "BatchNorm2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{
+              "num_batches_tracked" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {},
+                type: {:s, 64},
+                offset: 0,
+                strides: {},
+                storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/17"}
+              },
+              "running_mean" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {64},
+                type: {:f, 16},
+                offset: 0,
+                strides: {1},
+                storage: {:zip, "models/yolov3-tinyu.pt", ...}
+              },
+              "running_var" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {64},
+                type: {:f, 16},
+                offset: 0,
+                strides: {1},
+                storage: {:zip, ...}
+              }
+            },
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            "_modules" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "conv" => %Unpickler.Object{
+          constructor: "torch.nn.modules.conv.Conv2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.conv", name: "Conv2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        }
+      },
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "f" => -1,
+      "i" => 4,
+      "training" => false,
+      "type" => "ultralytics.nn.modules.Conv"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "5" => %Unpickler.Object{
+    constructor: "torch.nn.modules.pooling.MaxPool2d.__new__",
+    args: [%Unpickler.Global{scope: "torch.nn.modules.pooling", name: "MaxPool2d"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{},
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "ceil_mode" => false,
+      "dilation" => 1,
+      "f" => -1,
+      "i" => 5,
+      "kernel_size" => 2,
+      "padding" => 0,
+      "return_indices" => false,
+      "stride" => 2,
+      "training" => false,
+      "type" => "torch.nn.modules.pooling.MaxPool2d"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "6" => %Unpickler.Object{
+    constructor: "ultralytics.nn.modules.conv.Conv.__new__",
+    args: [%Unpickler.Global{scope: "ultralytics.nn.modules.conv", name: "Conv"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{
+        "act" => %Unpickler.Object{
+          constructor: "torch.nn.modules.activation.SiLU.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.activation", name: "SiLU"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            "_load_state_dict_pre_hooks" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "bn" => %Unpickler.Object{
+          constructor: "torch.nn.modules.batchnorm.BatchNorm2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.batchnorm", name: "BatchNorm2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{
+              "num_batches_tracked" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {},
+                type: {:s, 64},
+                offset: 0,
+                strides: {},
+                storage: {:zip, ...}
+              },
+              "running_mean" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {128},
+                type: {:f, 16},
+                offset: 0,
+                strides: {1},
+                storage: {...}
+              },
+              "running_var" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {128},
+                type: {:f, 16},
+                offset: 0,
+                strides: {...},
+                ...
+              }
+            },
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            "_load_state_dict_post_hooks" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "conv" => %Unpickler.Object{
+          constructor: "torch.nn.modules.conv.Conv2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.conv", name: "Conv2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            ...
+          },
+          append_items: [],
+          set_items: []
+        }
+      },
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "f" => -1,
+      "i" => 6,
+      "training" => false,
+      "type" => "ultralytics.nn.modules.Conv"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "7" => %Unpickler.Object{
+    constructor: "torch.nn.modules.pooling.MaxPool2d.__new__",
+    args: [%Unpickler.Global{scope: "torch.nn.modules.pooling", name: "MaxPool2d"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{},
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "ceil_mode" => false,
+      "dilation" => 1,
+      "f" => -1,
+      "i" => 7,
+      "kernel_size" => 2,
+      "padding" => 0,
+      "return_indices" => false,
+      "stride" => 2,
+      "training" => false,
+      "type" => "torch.nn.modules.pooling.MaxPool2d"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "8" => %Unpickler.Object{
+    constructor: "ultralytics.nn.modules.conv.Conv.__new__",
+    args: [%Unpickler.Global{scope: "ultralytics.nn.modules.conv", name: "Conv"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{
+        "act" => %Unpickler.Object{
+          constructor: "torch.nn.modules.activation.SiLU.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.activation", name: "SiLU"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            "_is_full_backward_hook" => nil,
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "bn" => %Unpickler.Object{
+          constructor: "torch.nn.modules.batchnorm.BatchNorm2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.batchnorm", name: "BatchNorm2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{
+              "num_batches_tracked" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {},
+                type: {:s, 64},
+                offset: 0,
+                strides: {},
+                ...
+              },
+              "running_mean" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {256},
+                type: {:f, ...},
+                offset: 0,
+                ...
+              },
+              "running_var" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+                shape: {256},
+                type: {...},
+                ...
+              }
+            },
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            "_forward_pre_hooks_with_kwargs" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        },
+        "conv" => %Unpickler.Object{
+          constructor: "torch.nn.modules.conv.Conv2d.__new__",
+          args: [%Unpickler.Global{scope: "torch.nn.modules.conv", name: "Conv2d"}],
+          kwargs: %{},
+          state: %{
+            "_backward_hooks" => %{},
+            "_backward_pre_hooks" => %{},
+            "_buffers" => %{},
+            "_forward_hooks" => %{},
+            "_forward_hooks_always_called" => %{},
+            "_forward_hooks_with_kwargs" => %{},
+            "_forward_pre_hooks" => %{},
+            ...
+          },
+          append_items: [],
+          set_items: []
+        }
+      },
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "f" => -1,
+      "i" => 8,
+      "training" => false,
+      "type" => "ultralytics.nn.modules.Conv"
+    },
+    append_items: [],
+    set_items: []
+  },
+  "9" => %Unpickler.Object{
+    constructor: "torch.nn.modules.pooling.MaxPool2d.__new__",
+    args: [%Unpickler.Global{scope: "torch.nn.modules.pooling", name: "MaxPool2d"}],
+    kwargs: %{},
+    state: %{
+      "_backward_hooks" => %{},
+      "_backward_pre_hooks" => %{},
+      "_buffers" => %{},
+      "_forward_hooks" => %{},
+      "_forward_hooks_always_called" => %{},
+      "_forward_hooks_with_kwargs" => %{},
+      "_forward_pre_hooks" => %{},
+      "_forward_pre_hooks_with_kwargs" => %{},
+      "_is_full_backward_hook" => nil,
+      "_load_state_dict_post_hooks" => %{},
+      "_load_state_dict_pre_hooks" => %{},
+      "_modules" => %{},
+      "_non_persistent_buffers_set" => %Unpickler.Object{
+        constructor: "__builtin__.set",
+        args: [[]],
+        kwargs: %{},
+        state: nil,
+        append_items: [],
+        set_items: []
+      },
+      "_parameters" => %{},
+      "_state_dict_hooks" => %{},
+      "_state_dict_pre_hooks" => %{},
+      "ceil_mode" => false,
+      "dilation" => 1,
+      "f" => -1,
+      "i" => 9,
+      "kernel_size" => 2,
+      "padding" => 0,
+      "return_indices" => false,
+      "stride" => 2,
+      "training" => false,
+      ...
+    },
+    append_items: [],
+    set_items: []
+  }
+}
+```
+
+```elixir
+loaded_params = 
+  %{}
+  |> put_block_params.(pt_model["0"],"0")
+  |> put_block_params.(pt_model["2"],"2")
+  |> put_block_params.(pt_model["4"],"4")
+  |> put_block_params.(pt_model["6"],"6")
+  |> put_block_params.(pt_model["8"],"8")
+  |> put_block_params.(pt_model["8"],"8")
+  |> put_block_params.(pt_model["10"],"10")
+  |> put_block_params.(pt_model["13"],"13")
+  |> put_block_params.(pt_model["14"],"14")
+  |> put_block_params.(pt_model["15"],"15")
+  |> put_block_params.(pt_model["16"],"16")
+  |> put_block_params.(pt_model["19"],"19")
+
+# cv2.0 and cv3.0 -> 26x26
+cv2_0 = pt_model["20"].state["_modules"]["cv2"].state["_modules"]["0"].state["_modules"]
+cv3_0 = pt_model["20"].state["_modules"]["cv3"].state["_modules"]["0"].state["_modules"]
+
+# cv2.1 and cv3.1 -> 13x13
+cv2_1 = pt_model["20"].state["_modules"]["cv2"].state["_modules"]["1"].state["_modules"]
+cv3_1 = pt_model["20"].state["_modules"]["cv3"].state["_modules"]["1"].state["_modules"]
+
+dfl = pt_model["20"].state["_modules"]["dfl"]
+
+loaded_params = 
+  loaded_params
+
+  # 26x26 cv2.0
+  |> put_block_params.(cv2_0["0"],"cv2.0.0")
+  |> put_block_params.(cv2_0["1"],"cv2.0.1")
+  |> Map.put("cv2.0.2.conv", %{
+    "kernel" => hd(cv2_0["2"].state["_parameters"]["weight"].args),
+    "bias" => hd(cv2_0["2"].state["_parameters"]["bias"].args),
+  })
+
+  # 26x26 cv3.0
+  |> put_block_params.(cv3_0["0"],"cv3.0.0")
+  |> put_block_params.(cv3_0["1"],"cv3.0.1")
+  |> Map.put("cv3.0.2.conv", %{
+    "kernel" => hd(cv3_0["2"].state["_parameters"]["weight"].args),
+    "bias" => hd(cv3_0["2"].state["_parameters"]["bias"].args),
+  })
+
+  # 13x13 cv2.1
+  |> put_block_params.(cv2_1["0"],"cv2.1.0")
+  |> put_block_params.(cv2_1["1"],"cv2.1.1")
+  |> Map.put("cv2.1.2.conv", %{
+    "kernel" => hd(cv2_1["2"].state["_parameters"]["weight"].args),
+    "bias" => hd(cv2_1["2"].state["_parameters"]["bias"].args),
+  })
+  # 13x13 cv3.1
+  |> put_block_params.(cv3_1["0"],"cv3.1.0")
+  |> put_block_params.(cv3_1["1"],"cv3.1.1")
+  |> Map.put("cv3.1.2.conv", %{
+    "kernel" => hd(cv3_1["2"].state["_parameters"]["weight"].args),
+    "bias" => hd(cv3_1["2"].state["_parameters"]["bias"].args),
+  })
+
+  # dfl
+  |> Map.put("dfl.conv", %{
+    "kernel" => hd(dfl.state["_modules"]["conv"].state["_parameters"]["weight"].args)
+  })
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+...
+          [0.96630859375]
+        ],
+        ...
+      ]
+    >,
+    "mean" => #Nx.Tensor<
+      f16[1024][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234921>
+      [
+        [
+          [0.0865478515625]
+        ],
+        [
+          [-0.062042236328125]
+        ],
+        [
+          [-0.061065673828125]
+        ],
+        [
+          [-0.372802734375]
+        ],
+        [
+          [-0.148681640625]
+        ],
+        [
+          [-0.190673828125]
+        ],
+        [
+          [-0.1617431640625]
+        ],
+        [
+          [-0.09283447265625]
+        ],
+        [
+          [-0.1649169921875]
+        ],
+        [
+          [-0.056640625]
+        ],
+        [
+          [-0.173828125]
+        ],
+        [
+          [-0.1688232421875]
+        ],
+        [
+          [0.0394287109375]
+        ],
+        [
+          [-0.275634765625]
+        ],
+        [
+          [-0.06402587890625]
+        ],
+        [
+          [-0.159912109375]
+        ],
+        ...
+      ]
+    >,
+    "var" => #Nx.Tensor<
+      f16[1024][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234922>
+      [
+        [
+          [0.081787109375]
+        ],
+        [
+          [0.12042236328125]
+        ],
+        [
+          [0.1361083984375]
+        ],
+        [
+          [0.0958251953125]
+        ],
+        [
+          [0.0994873046875]
+        ],
+        [
+          [0.1046142578125]
+        ],
+        [
+          [0.0826416015625]
+        ],
+        [
+          [0.11346435546875]
+        ],
+        [
+          [0.0860595703125]
+        ],
+        [
+          [0.0875244140625]
+        ],
+        [
+          [0.08868408203125]
+        ],
+        [
+          [0.08624267578125]
+        ],
+        [
+          [0.08074951171875]
+        ],
+        [
+          [0.10296630859375]
+        ],
+        [
+          [0.10223388671875]
+        ],
+        ...
+      ]
+    >
+  },
+  "19.bn" => %{
+    "beta" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234939>
+      [
+        [
+          [-1.5546875]
+        ],
+        [
+          [-0.82568359375]
+        ],
+        [
+          [-2.2421875]
+        ],
+        [
+          [-1.9599609375]
+        ],
+        [
+          [-2.486328125]
+        ],
+        [
+          [-2.7578125]
+        ],
+        [
+          [-1.9462890625]
+        ],
+        [
+          [-2.609375]
+        ],
+        [
+          [-3.041015625]
+        ],
+        [
+          [-0.93359375]
+        ],
+        [
+          [-1.3056640625]
+        ],
+        [
+          [-0.90283203125]
+        ],
+        [
+          [-1.8017578125]
+        ],
+        [
+          [-2.125]
+        ],
+        [
+          [-2.3359375]
+        ],
+        [
+          [1.3837890625]
+        ],
+        [
+          [-1.1064453125]
+        ],
+        ...
+      ]
+    >,
+    "gamma" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234940>
+      [
+        [
+          [0.95947265625]
+        ],
+        [
+          [0.98828125]
+        ],
+        [
+          [1.1650390625]
+        ],
+        [
+          [1.0537109375]
+        ],
+        [
+          [1.044921875]
+        ],
+        [
+          [1.056640625]
+        ],
+        [
+          [0.85791015625]
+        ],
+        [
+          [1.1982421875]
+        ],
+        [
+          [1.34375]
+        ],
+        [
+          [0.86865234375]
+        ],
+        [
+          [0.791015625]
+        ],
+        [
+          [0.78515625]
+        ],
+        [
+          [1.134765625]
+        ],
+        [
+          [1.0771484375]
+        ],
+        [
+          [1.0703125]
+        ],
+        [
+          [0.28369140625]
+        ],
+        ...
+      ]
+    >,
+    "mean" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234937>
+      [
+        [
+          [-0.016082763671875]
+        ],
+        [
+          [-0.09246826171875]
+        ],
+        [
+          [0.009521484375]
+        ],
+        [
+          [-0.7275390625]
+        ],
+        [
+          [-0.2607421875]
+        ],
+        [
+          [-0.22705078125]
+        ],
+        [
+          [-0.3212890625]
+        ],
+        [
+          [-0.032745361328125]
+        ],
+        [
+          [-0.0145263671875]
+        ],
+        [
+          [-0.11041259765625]
+        ],
+        [
+          [-0.380859375]
+        ],
+        [
+          [-0.049835205078125]
+        ],
+        [
+          [-0.04193115234375]
+        ],
+        [
+          [-0.1842041015625]
+        ],
+        [
+          [-0.298095703125]
+        ],
+        ...
+      ]
+    >,
+    "var" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234938>
+      [
+        [
+          [0.09417724609375]
+        ],
+        [
+          [0.0928955078125]
+        ],
+        [
+          [0.107177734375]
+        ],
+        [
+          [0.09173583984375]
+        ],
+        [
+          [0.0640869140625]
+        ],
+        [
+          [0.0609130859375]
+        ],
+        [
+          [0.060638427734375]
+        ],
+        [
+          [0.0728759765625]
+        ],
+        [
+          [0.058319091796875]
+        ],
+        [
+          [0.1328125]
+        ],
+        [
+          [0.053466796875]
+        ],
+        [
+          [0.11688232421875]
+        ],
+        [
+          [0.133056640625]
+        ],
+        [
+          [0.09771728515625]
+        ],
+        ...
+      ]
+    >
+  },
+  "8.bn" => %{
+    "beta" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234915>
+      [
+        [
+          [-0.53076171875]
+        ],
+        [
+          [-0.76171875]
+        ],
+        [
+          [-0.29296875]
+        ],
+        [
+          [-0.6962890625]
+        ],
+        [
+          [-0.82470703125]
+        ],
+        [
+          [-1.044921875]
+        ],
+        [
+          [-1.3603515625]
+        ],
+        [
+          [-0.94970703125]
+        ],
+        [
+          [-0.98095703125]
+        ],
+        [
+          [-2.447265625]
+        ],
+        [
+          [-1.2265625]
+        ],
+        [
+          [-0.8935546875]
+        ],
+        [
+          [-0.9013671875]
+        ],
+        [
+          [-0.6591796875]
+        ],
+        [
+          [-1.1357421875]
+        ],
+        [
+          [-0.91015625]
+        ],
+        ...
+      ]
+    >,
+    "gamma" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234916>
+      [
+        [
+          [0.99658203125]
+        ],
+        [
+          [1.3212890625]
+        ],
+        [
+          [1.0869140625]
+        ],
+        [
+          [0.873046875]
+        ],
+        [
+          [1.208984375]
+        ],
+        [
+          [1.388671875]
+        ],
+        [
+          [1.1845703125]
+        ],
+        [
+          [1.28515625]
+        ],
+        [
+          [1.0341796875]
+        ],
+        [
+          [1.2744140625]
+        ],
+        [
+          [1.07421875]
+        ],
+        [
+          [1.1513671875]
+        ],
+        [
+          [1.083984375]
+        ],
+        [
+          [1.1708984375]
+        ],
+        [
+          [1.3603515625]
+        ],
+        ...
+      ]
+    >,
+    "mean" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234913>
+      [
+        [
+          [-1.568359375]
+        ],
+        [
+          [-0.220703125]
+        ],
+        [
+          [-1.0556640625]
+        ],
+        [
+          [-0.359619140625]
+        ],
+        [
+          [-1.0693359375]
+        ],
+        [
+          [-0.48095703125]
+        ],
+        [
+          [-0.316162109375]
+        ],
+        [
+          [-0.7265625]
+        ],
+        [
+          [-0.59716796875]
+        ],
+        [
+          [-0.42333984375]
+        ],
+        [
+          [-0.2000732421875]
+        ],
+        [
+          [-0.367919921875]
+        ],
+        [
+          [-0.282470703125]
+        ],
+        [
+          [-0.1942138671875]
+        ],
+        ...
+      ]
+    >,
+    "var" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234914>
+      [
+        [
+          [0.6708984375]
+        ],
+        [
+          [0.7412109375]
+        ],
+        [
+          [1.025390625]
+        ],
+        [
+          [0.3115234375]
+        ],
+        [
+          [0.94091796875]
+        ],
+        [
+          [0.71728515625]
+        ],
+        [
+          [0.4619140625]
+        ],
+        [
+          [0.5771484375]
+        ],
+        [
+          [0.47509765625]
+        ],
+        [
+          [0.396240234375]
+        ],
+        [
+          [0.387939453125]
+        ],
+        [
+          [0.8173828125]
+        ],
+        [
+          [0.64599609375]
+        ],
+        ...
+      ]
+    >
+  },
+  "14.conv" => %{
+    "kernel" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+      shape: {256, 1024, 1, 1},
+      type: {:f, 16},
+      offset: 0,
+      strides: {1024, 1, 1, 1},
+      storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/42"}
+    }
+  },
+  "19.conv" => %{
+    "kernel" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+      shape: {256, 384, 3, 3},
+      type: {:f, 16},
+      offset: 0,
+      strides: {3456, 9, 3, 1},
+      storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/60"}
+    }
+  },
+  "15.conv" => %{
+    "kernel" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+      shape: {512, 256, 3, 3},
+      type: {:f, 16},
+      offset: 0,
+      strides: {2304, 9, 3, 1},
+      storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/48"}
+    }
+  },
+  "cv2.0.1.bn" => %{
+    "beta" => #Nx.Tensor<
+      f16[64][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234947>
+      [
+        [
+          [-1.1640625]
+        ],
+        [
+          [0.71337890625]
+        ],
+        [
+          [0.80615234375]
+        ],
+        [
+          [0.380615234375]
+        ],
+        [
+          [0.477783203125]
+        ],
+        [
+          [0.2091064453125]
+        ],
+        [
+          [1.4599609375]
+        ],
+        [
+          [1.337890625]
+        ],
+        [
+          [1.6728515625]
+        ],
+        [
+          [0.11749267578125]
+        ],
+        [
+          [-0.2139892578125]
+        ],
+        [
+          [1.2353515625]
+        ],
+        ...
+      ]
+    >,
+    "gamma" => #Nx.Tensor<
+      f16[64][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234948>
+      [
+        [
+          [3.35546875]
+        ],
+        [
+          [1.2666015625]
+        ],
+        [
+          [2.6640625]
+        ],
+        [
+          [1.7880859375]
+        ],
+        [
+          [1.0634765625]
+        ],
+        [
+          [2.890625]
+        ],
+        [
+          [3.376953125]
+        ],
+        [
+          [1.33203125]
+        ],
+        [
+          [1.8505859375]
+        ],
+        [
+          [2.75]
+        ],
+        [
+          [3.275390625]
+        ],
+        ...
+      ]
+    >,
+    "mean" => #Nx.Tensor<
+      f16[64][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234945>
+      [
+        [
+          [-0.056640625]
+        ],
+        [
+          [0.307373046875]
+        ],
+        [
+          [-0.1134033203125]
+        ],
+        [
+          [-0.045196533203125]
+        ],
+        [
+          [0.08966064453125]
+        ],
+        [
+          [-0.1156005859375]
+        ],
+        [
+          [0.36767578125]
+        ],
+        [
+          [-0.440185546875]
+        ],
+        [
+          [-0.036346435546875]
+        ],
+        [
+          [-0.082275390625]
+        ],
+        ...
+      ]
+    >,
+    "var" => #Nx.Tensor<
+      f16[64][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234946>
+      [
+        [
+          [0.1087646484375]
+        ],
+        [
+          [0.1309814453125]
+        ],
+        [
+          [0.0970458984375]
+        ],
+        [
+          [0.1361083984375]
+        ],
+        [
+          [0.069580078125]
+        ],
+        [
+          [0.08099365234375]
+        ],
+        [
+          [0.1158447265625]
+        ],
+        [
+          [0.06353759765625]
+        ],
+        [
+          [0.08050537109375]
+        ],
+        ...
+      ]
+    >
+  },
+  "0.conv" => %{
+    "kernel" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+      shape: {16, 3, 3, 3},
+      type: {:f, 16},
+      offset: 0,
+      strides: {27, 9, 3, 1},
+      storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/0"}
+    }
+  },
+  "cv2.1.1.bn" => %{
+    "beta" => #Nx.Tensor<
+      f16[64][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234963>
+      [
+        [
+          [0.8037109375]
+        ],
+        [
+          [1.0380859375]
+        ],
+        [
+          [1.18359375]
+        ],
+        [
+          [0.269287109375]
+        ],
+        [
+          [0.76513671875]
+        ],
+        [
+          [0.004245758056640625]
+        ],
+        [
+          [0.9609375]
+        ],
+        [
+          [0.425537109375]
+        ],
+        [
+          [1.7783203125]
+        ],
+        [
+          [1.2509765625]
+        ],
+        ...
+      ]
+    >,
+    "gamma" => #Nx.Tensor<
+      f16[64][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234964>
+      [
+        [
+          [3.828125]
+        ],
+        [
+          [2.50390625]
+        ],
+        [
+          [1.4921875]
+        ],
+        [
+          [2.59375]
+        ],
+        [
+          [2.67578125]
+        ],
+        [
+          [4.84765625]
+        ],
+        [
+          [2.935546875]
+        ],
+        [
+          [4.4453125]
+        ],
+        [
+          [2.59765625]
+        ],
+        ...
+      ]
+    >,
+    "mean" => #Nx.Tensor<
+      f16[64][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234961>
+      [
+        [
+          [-0.1226806640625]
+        ],
+        [
+          [-0.186767578125]
+        ],
+        [
+          [-0.1732177734375]
+        ],
+        [
+          [-0.268798828125]
+        ],
+        [
+          [-0.140380859375]
+        ],
+        [
+          [-0.032958984375]
+        ],
+        [
+          [-0.0589599609375]
+        ],
+        [
+          [-0.075439453125]
+        ],
+        ...
+      ]
+    >,
+    "var" => #Nx.Tensor<
+      f16[64][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234962>
+      [
+        [
+          [0.400634765625]
+        ],
+        [
+          [0.11920166015625]
+        ],
+        [
+          [0.184326171875]
+        ],
+        [
+          [0.1982421875]
+        ],
+        [
+          [0.150390625]
+        ],
+        [
+          [0.284423828125]
+        ],
+        [
+          [0.1866455078125]
+        ],
+        ...
+      ]
+    >
+  },
+  "cv3.1.0.conv" => %{
+    "kernel" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+      shape: {256, 512, 3, 3},
+      type: {:f, 16},
+      offset: 0,
+      strides: {4608, 9, 3, 1},
+      storage: {:zip, "models/yolov3-tinyu.pt", "yolov3-tinyu/data/108"}
+    }
+  },
+  "14.bn" => %{
+    "beta" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234927>
+      [
+        [
+          [-1.779296875]
+        ],
+        [
+          [-1.77734375]
+        ],
+        [
+          [-0.223388671875]
+        ],
+        [
+          [-2.41796875]
+        ],
+        [
+          [-0.38330078125]
+        ],
+        [
+          [-2.5234375]
+        ],
+        [
+          [-0.80029296875]
+        ],
+        [
+          [-0.888671875]
+        ],
+        ...
+      ]
+    >,
+    "gamma" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234928>
+      [
+        [
+          [1.96484375]
+        ],
+        [
+          [1.51953125]
+        ],
+        [
+          [1.1640625]
+        ],
+        [
+          [1.8759765625]
+        ],
+        [
+          [1.2685546875]
+        ],
+        [
+          [1.7783203125]
+        ],
+        [
+          [1.74609375]
+        ],
+        ...
+      ]
+    >,
+    "mean" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234925>
+      [
+        [
+          [-0.0401611328125]
+        ],
+        [
+          [0.24853515625]
+        ],
+        [
+          [0.30126953125]
+        ],
+        [
+          [0.325927734375]
+        ],
+        [
+          [0.26611328125]
+        ],
+        [
+          [0.30078125]
+        ],
+        ...
+      ]
+    >,
+    "var" => #Nx.Tensor<
+      f16[256][1][1]
+      EXLA.Backend<host:0, 0.3974809840.2562850832.234926>
+      [
+        [
+          [0.0168609619140625]
+        ],
+        [
+          [0.01473236083984375]
+        ],
+        [
+          [0.01540374755859375]
+        ],
+        [
+          [0.01554107666015625]
+        ],
+        [
+          [0.0201873779296875]
+        ],
+        ...
+      ]
+    >
+  },
+  "cv3.1.2.conv" => %{
+    "bias" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+      shape: {80},
+      type: {:f, 16},
+      offset: 0,
+      strides: {1},
+      storage: {:zip, "models/yolov3-tinyu.pt", ...}
+    },
+    "kernel" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+      shape: {80, 256, 1, 1},
+      type: {:f, 16},
+      offset: 0,
+      strides: {256, 1, ...},
+      storage: {:zip, ...}
+    }
+  },
+  "2.conv" => %{
+    "kernel" => %Bumblebee.Conversion.PyTorchLoader.FileTensor{
+      shape: {32, 16, 3, 3},
+      type: {:f, 16},
+      offset: 0,
+      strides: {144, 9, ...},
+      storage: {:zip, ...}
+    }
+  }
+}
+```
+
+## Compile and Run
+
+```elixir
+{init_fn, predict_fn} = Axon.build(head, mode: :inference, debug: true, compiler: EXLA)
+
+input = Nx.template({1, 3, 416, 416}, :f32)
+params = init_fn.(input, loaded_params)
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+
+14:25:56.083 [debug] Axon finished graph traversal in 0.2ms
+
+14:25:56.085 [warning] passing parameter map to initialization is deprecated, use %Axon.ModelState{} instead
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter bias does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.089 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter bias does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter bias does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.090 [warning] initial type for parameter bias does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter beta does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter gamma does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter mean does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter var does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [warning] initial type for parameter kernel does not match policy, consider using Axon.MixedPrecision.cast before passing initial state to model initialization function to avoid type casts
+
+14:25:56.091 [debug] Axon finished init expression generation in 3.6ms
+
+14:25:56.092 [debug] EXLA defn evaluation #Function<7.95645575/2 in Axon.Compiler.build/2> cache miss in 8.5ms
+
+14:25:56.161 [debug] EXLA compilation #Function<7.95645575/2 in Axon.Compiler.build/2> cache miss in 68.6ms (67.7ms in XLA)
+
+14:25:56.161 [debug] EXLA device 0 lock in 0.0ms
+
+14:25:56.198 [debug] EXLA execution on device 0 in 36.7ms
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+#Axon.ModelState<
+  Parameters: 12182177 (48.73 MB)
+  Trainable Parameters: 12173249 (48.69 MB)
+  Trainable State: 8928, (35.71 KB)
+>
+```
+
+```elixir
+to_detected_objects = fn bboxes, model_classes ->
+  Enum.map(bboxes, fn [cx, cy, w, h, prob, class_idx] ->
+    class_idx = round(class_idx)
+
+    %{
+      prob: prob,
+      bbox: %{cx: round(cx), cy: round(cy), w: ceil(w), h: ceil(h)},
+      class_idx: class_idx,
+      class: Map.get(model_classes, class_idx)
+    }
+  end)
+end
+
+model_classes = 
+  ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush"]
+  |> Enum.with_index()
+  |> Enum.map(fn {class, idx} -> {idx, class} end) 
+  |> Map.new()
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+%{
+  39 => "bottle",
+  74 => "clock",
+  59 => "bed",
+  69 => "oven",
+  67 => "cell phone",
+  45 => "bowl",
+  50 => "broccoli",
+  22 => "zebra",
+  51 => "carrot",
+  26 => "handbag",
+  63 => "laptop",
+  47 => "apple",
+  27 => "tie",
+  77 => "teddy bear",
+  0 => "person",
+  5 => "bus",
+  21 => "bear",
+  62 => "tv",
+  30 => "skis",
+  16 => "dog",
+  3 => "motorcycle",
+  53 => "pizza",
+  33 => "kite",
+  14 => "bird",
+  40 => "wine glass",
+  37 => "surfboard",
+  24 => "backpack",
+  17 => "horse",
+  48 => "sandwich",
+  73 => "book",
+  11 => "stop sign",
+  57 => "couch",
+  43 => "knife",
+  6 => "train",
+  20 => "elephant",
+  60 => "dining table",
+  28 => "suitcase",
+  25 => "umbrella",
+  1 => "bicycle",
+  58 => "potted plant",
+  32 => "sports ball",
+  76 => "scissors",
+  36 => "skateboard",
+  35 => "baseball glove",
+  15 => "cat",
+  78 => "hair drier",
+  64 => "mouse",
+  75 => "vase",
+  66 => "keyboard",
+  71 => "sink",
+  ...
+}
+```
+
+```elixir
+image = Image.open!("kite_resized.jpg")
+image_nx = Image.to_nx!(image)
+
+# H, W, C
+image_nx.shape
+
+
+# HWC -> BCHW (batch, channel, height, width)
+input_image = 
+  image_nx
+  |> Nx.transpose(axes: [2, 0, 1])
+  |> Nx.new_axis(0)
+  |> Nx.rename([:batch, :channels, :height, :width])
+  # normalization
+  |> Nx.divide(255)
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+#Nx.Tensor<
+  f32[batch: 1][channels: 3][height: 416][width: 416]
+  EXLA.Backend<host:0, 0.3974809840.2562850825.235329>
+  [
+    [
+      [
+        [0.9176470637321472, 0.9215686321258545, 0.9254902005195618, 0.9254902005195618, 0.9254902005195618, 0.9254902005195618, 0.929411768913269, 0.929411768913269, 0.929411768913269, 0.929411768913269, 0.9333333373069763, 0.9333333373069763, 0.9333333373069763, 0.9333333373069763, 0.9333333373069763, 0.9254902005195618, 0.9254902005195618, 0.9215686321258545, 0.929411768913269, 0.9333333373069763, 0.9333333373069763, 0.929411768913269, 0.929411768913269, 0.9254902005195618, 0.9215686321258545, 0.9254902005195618, 0.929411768913269, 0.9333333373069763, 0.9411764740943909, 0.9411764740943909, 0.9372549057006836, 0.9372549057006836, 0.929411768913269, 0.929411768913269, 0.929411768913269, 0.929411768913269, 0.929411768913269, 0.929411768913269, 0.929411768913269, 0.929411768913269, 0.9333333373069763, 0.929411768913269, 0.929411768913269, 0.929411768913269, 0.9254902005195618, 0.9254902005195618, 0.9254902005195618, 0.9254902005195618, 0.9215686321258545, 0.9176470637321472, ...],
+        ...
+      ],
+      ...
+    ]
+  ]
+>
+```
+
+```elixir
+yolo_output = 
+  predict_fn.(params, input_image)
+  |> Nx.reshape({845, 84})
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+
+14:30:09.913 [debug] EXLA defn evaluation #Function<5.95645575/2 in Axon.Compiler.build/2> cache hit in 0.6ms
+
+14:30:09.914 [debug] EXLA compilation #Function<5.95645575/2 in Axon.Compiler.build/2> cache hit in 0.0ms
+
+14:30:09.914 [debug] EXLA device 0 lock in 0.1ms
+
+14:30:10.003 [debug] EXLA execution on device 0 in 88.7ms
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+#Nx.Tensor<
+  f32[845][84]
+  EXLA.Backend<host:0, 0.3974809840.2562850832.235179>
+  [
+    [8.197525024414062, 8.409028053283691, 16.161834716796875, 15.729818344116211, 2.4422035949100973e-6, 7.586147034999158e-7, 2.2798692498327e-6, 9.269634801967186e-7, 1.7987815681408392e-6, 5.759948749073374e-7, 4.423527002472838e-7, 8.78304661000584e-7, 1.2620134839380626e-6, 4.804477953257447e-7, 2.883873548853444e-7, 4.86144983824488e-7, 3.8571360505557095e-7, 8.381584848393686e-7, 1.5381895082100527e-6, 3.285597074409452e-7, 3.371300465460081e-7, 5.399733709054999e-7, 6.496608193629072e-7, 4.2090925944648916e-7, 4.5848321406083414e-7, 3.719442247529514e-7, 6.094914510867966e-7, 5.129834335093619e-7, 3.8480459352285834e-7, 1.6563285498705227e-6, 3.882349233208515e-7, 4.256121997059381e-7, 3.069501701702393e-7, 7.656254865651135e-7, 1.6356335663658683e-6, 7.929912158033403e-7, 8.126709190037218e-7, 2.919542794188601e-6, 1.2846310255554272e-6, 2.3372190582904295e-7, 5.482215215124597e-7, 2.301713493579882e-6, 1.0977590818583849e-6, 5.142226768839464e-7, 7.355073989856464e-7, 8.001219953257532e-7, 1.037366814671259e-6, 7.8670757375221e-7, 9.063077186510782e-7, 1.5224280787151656e-6, ...],
+    ...
+  ]
+>
+```
+
+```elixir
+# 845 x 84 -> 845x4 , 845x80
+{bboxes, classes} = Nx.split(yolo_output, 4, axis: 1)
+
+
+indices = Nx.argmax(classes, axis: 1) |> Nx.new_axis(-1)
+probs = Nx.take_along_axis(classes, indices, axis: 1)
+
+# [cx, cy, w, h, prob, class_idx]
+result_nx = Nx.concatenate([bboxes, probs, indices], axis: 1)
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+#Nx.Tensor<
+  f32[845][6]
+  EXLA.Backend<host:0, 0.3974809840.2562850836.249880>
+  [
+    [8.197525024414062, 8.409028053283691, 16.161834716796875, 15.729818344116211, 2.919542794188601e-6, 33.0],
+    [34.307456970214844, 6.379242897033691, 67.27745056152344, 12.581216812133789, 2.8956824280612636e-6, 33.0],
+    [46.64237594604492, 6.746471405029297, 91.80304718017578, 13.277162551879883, 3.2025079690356506e-6, 33.0],
+    [60.92448425292969, 7.489252090454102, 117.10906982421875, 14.852371215820312, 2.848367557817255e-6, 33.0],
+    [70.61458587646484, 7.626098155975342, 136.71180725097656, 15.19316577911377, 2.673279368536896e-6, 33.0],
+    [87.4850845336914, 7.318569183349609, 145.14500427246094, 14.558643341064453, 2.416646339042927e-6, 33.0],
+    [97.12102508544922, 7.109743595123291, 172.60789489746094, 14.199481010437012, 2.8217821181897307e-6, 33.0],
+    [108.12155151367188, 6.916595935821533, 182.60250854492188, 13.795552253723145, 2.4873618258425267e-6, 33.0],
+    [130.85885620117188, 6.695874214172363, ...],
+    ...
+  ]
+>
+```
+
+```elixir
+object_candidates = 
+  result_nx
+  |> Nx.to_list()
+  |> to_detected_objects.(model_classes)
+  |> Enum.filter(& &1.prob > 0.24)
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+[
+  %{class: "kite", class_idx: 33, bbox: %{h: 37, w: 37, cx: 303, cy: 38}, prob: 0.8579346537590027},
+  %{class: "kite", class_idx: 33, bbox: %{h: 37, w: 36, cx: 303, cy: 38}, prob: 0.8662872910499573},
+  %{class: "kite", class_idx: 33, bbox: %{h: 37, w: 37, cx: 302, cy: 39}, prob: 0.8535405993461609},
+  %{class: "kite", class_idx: 33, bbox: %{h: 36, w: 36, cx: 302, cy: 39}, prob: 0.8806827664375305},
+  %{class: "kite", class_idx: 33, bbox: %{h: 38, w: 37, cx: 302, cy: 39}, prob: 0.4444209039211273},
+  %{class: "kite", class_idx: 33, bbox: %{h: 38, w: 37, cx: 302, cy: 39}, prob: 0.45862242579460144},
+  %{class: "kite", class_idx: 33, bbox: %{h: 24, w: 14, cx: 136, cy: 108}, prob: 0.7983798384666443},
+  %{
+    class: "kite",
+    class_idx: 33,
+    bbox: %{h: 11, w: 10, cx: 280, cy: 154},
+    prob: 0.28642821311950684
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 27, w: 13, cx: 39, cy: 243},
+    prob: 0.42822161316871643
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 15, w: 17, cx: 253, cy: 233},
+    prob: 0.47550591826438904
+  },
+  %{class: "person", class_idx: 0, bbox: %{h: 22, w: 13, cx: 12, cy: 245}, prob: 0.2691207230091095},
+  %{class: "person", class_idx: 0, bbox: %{h: 26, w: 13, cx: 39, cy: 243}, prob: 0.5828843712806702},
+  %{class: "person", class_idx: 0, bbox: %{h: 16, w: 10, cx: 85, cy: 252}, prob: 0.4271494746208191},
+  %{class: "person", class_idx: 0, bbox: %{h: 75, w: 27, cx: 61, cy: 317}, prob: 0.3328145146369934},
+  %{class: "person", class_idx: 0, bbox: %{h: 75, w: 26, cx: 61, cy: 317}, prob: 0.7689462304115295},
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 75, w: 26, cx: 61, cy: 317},
+    prob: 0.48588600754737854
+  },
+  %{class: "person", class_idx: 0, bbox: %{h: 74, w: 26, cx: 61, cy: 317}, prob: 0.7171552777290344},
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 74, w: 26, cx: 61, cy: 316},
+    prob: 0.46378883719444275
+  },
+  %{class: "person", class_idx: 0, bbox: %{h: 75, w: 26, cx: 61, cy: 317}, prob: 0.7818372845649719},
+  %{class: "person", class_idx: 0, bbox: %{h: 75, w: 26, cx: 61, cy: 317}, prob: 0.5310443043708801},
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 80, w: 28, cx: 111, cy: 360},
+    prob: 0.7710358500480652
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 79, w: 28, cx: 112, cy: 360},
+    prob: 0.7293477654457092
+  },
+  %{class: "person", class_idx: 0, bbox: %{h: 75, w: 25, cx: 61, cy: 317}, prob: 0.7807389497756958},
+  %{class: "person", class_idx: 0, bbox: %{h: 75, w: 26, cx: 61, cy: 317}, prob: 0.5429251790046692},
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 80, w: 28, cx: 111, cy: 360},
+    prob: 0.7474114298820496
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 80, w: 28, cx: 112, cy: 360},
+    prob: 0.7359161972999573
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 79, w: 28, cx: 111, cy: 360},
+    prob: 0.7011607885360718
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 79, w: 28, cx: 112, cy: 360},
+    prob: 0.7236410975456238
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 80, w: 28, cx: 112, cy: 361},
+    prob: 0.6696802973747253
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 80, w: 28, cx: 112, cy: 360},
+    prob: 0.7709687352180481
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 81, w: 27, cx: 111, cy: 360},
+    prob: 0.5359252691268921
+  },
+  %{
+    class: "person",
+    class_idx: 0,
+    bbox: %{h: 81, w: 27, cx: 111, cy: 360},
+    prob: 0.6157991886138916
+  }
+]
+```
+
+```elixir
+Enum.count(object_candidates)
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+32
+```
+
+```elixir
+KinoYOLO.Draw.draw_detected_objects(image, object_candidates)
+```
+
+## Filtering and NMS (Non-Max-Suppression)
+
+```elixir
+defmodule YOLO.NMS do
+
+  def run(tensor, prob_threshold, iou_threshold) do
+    tensor
+    |> filter_predictions(prob_threshold)
+    # the results sorted desc by probability
+    |> nms(iou_threshold)
+  end
+
+  def filter_predictions(tensor, prob_threshold) do
+    {rows, columns} = tensor.shape
+    class_count = columns - 4
+    bboxes = Nx.slice(tensor, [0, 0], [rows, 4])
+    # focusing on the class predictions
+    probs = Nx.slice(tensor, [0, 4], [rows, class_count])
+    # getting the max probability for each row (for each detected object)
+    max_prob = Nx.reduce_max(probs, axes: [1])
+    # for each row (each detected object) get the class index with max prob
+    max_prob_class = Nx.argmax(probs, axis: 1)
+
+    # returning the indices of a descending ordered `max_prob` tensor
+    sorted_idx = Nx.argsort(max_prob, direction: :desc)
+
+    # concatenating the columns [cx, cy, w, h, prob, class] and getting the rows in sorted desc order
+    detected_objects =
+      Nx.concatenate([bboxes, Nx.new_axis(max_prob, 1), Nx.new_axis(max_prob_class, 1)], axis: 1)
+      |> Nx.take(sorted_idx)
+
+    # taking only the rows above the given probability threshold
+    Enum.take_while(Nx.to_list(detected_objects), fn [_cx, _cy, _w, _h, prob, _class] ->
+      prob >= prob_threshold
+    end)
+  end
+
+  @doc """
+  Applies Non-Maximum Suppression (NMS) for each class, discarding bounding boxes with an
+  IoU exceeding the specified `iou_threshold`.
+  """
+  def nms(bboxes, iou_threshold) do
+    bboxes
+    # group results by class
+    |> Enum.group_by(fn [_cx, _cy, _w, _h, _prob, class] -> class end)
+    # run nms for each class
+    # keep the highest prob bbox and compare the IoU with rest of the bbox of the same class.
+    # keep all the bbox below the given `iou_threshold`.
+    |> Enum.reduce([], fn {_class, class_bboxes}, kept_bboxes ->
+      # adding the results for the given class
+      kept_bboxes ++ class_nms(class_bboxes, iou_threshold)
+    end)
+  end
+
+  # `bboxes` are in the same class
+  # returning the non-suppresed bboxes
+  defp class_nms([high_prob_bbox | rest] = _class_bboxes, iou_threshold) do
+    Enum.reduce(rest, [high_prob_bbox], fn bbox, kept_class_bboxes ->
+      # [xc, yc, w, h, _, _]
+      if iou_below_all?(bbox, kept_class_bboxes, iou_threshold) do
+        # not  overlapping, keeping it.
+        [bbox | kept_class_bboxes]
+      else
+        kept_class_bboxes
+      end
+    end)
+  end
+
+  defp iou_below_all?(bbox, kept_bboxes, iou_threshold) do
+    Enum.all?(kept_bboxes, fn valid_bbox ->
+      iou(valid_bbox, bbox) <= iou_threshold
+    end)
+  end
+
+  @doc """
+  IoU (Intersection over Union) measures the ratio of the area of overlap between
+  two bounding boxes to the area of their union.
+
+  IoU = A ∩ B / A U B
+  """
+  def iou([ax, ay, aw, ah], [bx, by, bw, bh]) do
+    x1 = max(ax - aw / 2, bx - bw / 2)
+    y1 = max(ay - ah / 2, by - bh / 2)
+    x2 = min(ax + aw / 2, bx + bw / 2)
+    y2 = min(ay + ah / 2, by + bh / 2)
+
+    # A ∩ B
+    int_w = max(x2 - x1, 0)
+    int_h = max(y2 - y1, 0)
+    intersection = int_w * int_h
+
+    # A U B
+    union = aw * ah + bw * bh - intersection
+
+    intersection / union
+  end
+
+  def iou([ax, ay, aw, ah | _], [bx, by, bw, bh | _]) do
+    iou([ax, ay, aw, ah], [bx, by, bw, bh])
+  end
+end
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+{:module, YOLO.NMS, <<70, 79, 82, 49, 0, 0, 27, ...>>, {:iou, 2}}
+```
+
+```elixir
+filtered_results = YOLO.NMS.run(yolo_output, 0.25, 0.5)
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+[
+  [11.536794662475586, 244.74667358398438, 12.17898178100586, 21.643234252929688,
+   0.2691207230091095, 0.0],
+  [84.60861206054688, 252.15802001953125, 9.122886657714844, 15.696151733398438, 0.4271494746208191,
+   0.0],
+  [253.25906372070312, 233.01840209960938, 16.095748901367188, 14.490478515625, 0.47550591826438904,
+   0.0],
+  [39.17755126953125, 243.34735107421875, 12.260383605957031, 25.7030029296875, 0.5828843712806702,
+   0.0],
+  [111.35737609863281, 360.17138671875, 27.245635986328125, 79.41543579101562, 0.7710358500480652,
+   0.0],
+  [60.63313674926758, 317.0699768066406, 25.54096221923828, 74.3643798828125, 0.7818372845649719,
+   0.0],
+  [280.46246337890625, 154.0738983154297, 9.586517333984375, 10.506256103515625,
+   0.28642821311950684, 33.0],
+  [135.75985717773438, 107.7701644897461, 13.976470947265625, 23.015548706054688,
+   0.7983798384666443, 33.0],
+  [302.4876708984375, 38.503746032714844, 35.508514404296875, 35.84672546386719, 0.8806827664375305,
+   33.0]
+]
+```
+
+```elixir
+Enum.count(filtered_results)
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+9
+```
+
+```elixir
+KinoYOLO.Draw.draw_detected_objects(image, to_detected_objects.(filtered_results, model_classes))
+```
